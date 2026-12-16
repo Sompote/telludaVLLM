@@ -152,3 +152,13 @@ engine/qwen4/target/release/tv-run "$QWEN_MODEL" --threads 8 --n 12 \
 
 A single-thread benchmark (`tv-kbench`) showed that the IQ3 expert decode ran at 2.4 G weights/s per core against 8.0 for Q6_K, because each group of values needs a table gather. Two changes followed. Products now use signed-byte weights and activations quantized to 8 bits per block of 32, which adds 20 to 40% on large dense products (115 against 82 G MAC/s on the delta-net input with eight columns) and deviates from the exact product by 3 to 6 parts per thousand. Each IQ3 expert is repacked exactly to 4-bit codes on first use and decoded with a byte shuffle, which runs at 17 to 20 G weights/s per core. Direct decode of eight sequences on the CPU then gave 10.9 to 12.7 tokens/s, the vLLM path gave 10.6 to 10.9, and dense projections on the Radeon in two streams gave 8.38. The main README carries the tables.
 
+## Night of 16 to 17 December: from 10.8 to about 20 tokens/s decode
+
+The measurements in this section were taken by alternating builds in short runs after a cooldown, or by cycle counts from `/usr/bin/time -l`, because single wall-clock runs on this machine differed by a third from one run to the next.
+
+A sample profile showed that kernels were only part of the cost. The changes that followed, in order: Q8_0, IQ4_XS and Q4_K rows multiplied straight from the file bytes, product results written directly from the parallel region, F16C for block scales, the dense Q6_K and Q8_0 weights held as bytes with integer block scales and sums kept in 32-bit integers over 256 values, column chunks of 32 for wide products, and expert block scales stored as a 4-bit code per 32 values. The first three together cut cycles by about 6% (514 against 547 G for the same run). The integer block scales raised the output head from 121 to 167 G multiply-adds/s with eight columns.
+
+Rejected after measurement: fusing products that share an input (13.2 against 13.5 tokens/s), a direct IQ3 kernel without the cache (2.15 against 12.5 G weights/s per core, with gather or with ordinary loads), 4, 6, 12 and 16 threads, two and four CPU streams (14.5, 14.5 and 10.1 tokens/s for one, two and four), caching IQ4_XS experts, and the device chain on the Radeon with all experts on the CPU (1.0 s per step rising to 16 s).
+
+The rested vLLM rounds ended at 19.2 to 20.7 tokens/s decode in total and 14.0 to 14.6 end to end for eight requests, and 6.6 tokens/s decode for one request. The main README carries the tables.
+

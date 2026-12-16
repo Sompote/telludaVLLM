@@ -6,7 +6,7 @@ This repository serves **Qwen4-35B-A3B** with **vLLM** on a 2019 Intel MacBook P
 
 ## Status
 
-The engine reproduces the saved CPU reference for the first 18 greedy tokens and serves `/v1/completions` and `/v1/chat/completions` through the unmodified vLLM frontend. On the CPU alone, eight concurrent requests decode at 10.6 to 10.9 tokens/s in total through vLLM, and direct decode runs of eight sequences range from 10.9 to 12.7 tokens/s depending on how hot the machine is. A target of 12 tokens/s is therefore reached only in the cooler direct runs. The CPU-only configuration is the one to use, because with the current CPU kernels the Radeon makes batched decode slower. The [results](#results) give every number with its basis.
+The engine reproduces the saved CPU reference for the first 18 greedy tokens and serves `/v1/completions` and `/v1/chat/completions` through the unmodified vLLM frontend. On the CPU alone, eight concurrent requests decode at 19 to 21 tokens/s in total through vLLM, and 14.0 to 14.6 tokens/s end to end when the time for their prompts is counted. A single request decodes at 6.6 tokens/s. These are rested figures: each round starts after the machine has cooled, and a run on a warm machine is slower. The CPU-only configuration is the one to use, because the Radeon makes this engine slower in every arrangement tested. The [results](#results) give every number with its basis.
 
 ## Architecture
 
@@ -32,7 +32,7 @@ flowchart TB
     subgraph exec["telluda-qwen4: engine/qwen4"]
         gguf["GGUF reader<br/>memory-mapped split files"]
         fwd["Qwen4 forward pass<br/>batched over sequences, two concurrent streams"]
-        cpu["CPU kernels<br/>AVX2 integer products, 4-bit expert cache"]
+        cpu["CPU kernels<br/>integer products, byte and 4-bit caches"]
         gpu["Telluda backend<br/>CUDA driver API, PTX kernels"]
     end
 
@@ -77,7 +77,7 @@ One token reads about 3.3 billion weights: 1.0 billion in routed experts, 1.8 bi
 
 ### One decode step
 
-A layer alternates between dense work, which suits the Radeon, and expert work, which is split between the devices. With the device chain enabled, the dense products of a layer and the element-wise steps between them stay on the Radeon, and the host reads back only two small vectors per layer. Two streams run this sequence at the same time on half of the batch each, so that one uses the CPU while the other waits for the Radeon.
+On the CPU alone, which is the recommended configuration, a step is the same sequence of products with every box on the host. The diagram below shows the optional device chain, which is correct but slower on this machine. A layer alternates between dense work and expert work. With the device chain enabled, the dense products of a layer and the element-wise steps between them stay on the Radeon, and the host reads back only two small vectors per layer. Two streams run this sequence at the same time on half of the batch each, so that one uses the CPU while the other waits for the Radeon.
 
 ```mermaid
 sequenceDiagram
@@ -104,9 +104,20 @@ The sequence state stays on the host in every configuration: the token history, 
 
 ### CPU kernels
 
-The CPU path multiplies packed weight codes directly. Weights stay signed bytes with one scale per 16 values, and activations are quantized to signed bytes with one scale per block of 32, so a product of 32 values is two integer instructions and no row is expanded to floats. This is the scheme of llama.cpp's CPU kernels, and it deviates from the exact single-precision product by 3 to 6 parts per thousand.
+The CPU path multiplies packed weight codes directly and never expands a row to floats. Four kernels cover the model, and each was added because a profile showed the step it replaces.
 
-The routed experts needed one more step. Their IQ3 format decodes through a table gather, which ran at 2.4 billion weights per second on one core, 3.3 times slower than the Q6_K decode, and the experts are one third of the work. IQ3 values are one of eight magnitudes with a sign, so each expert is repacked exactly to 4-bit codes on its first use and then decoded with one byte-shuffle instruction. That kernel runs at 17 to 20 billion weights per second on one core, which leaves the expert stage limited by memory bandwidth. The cache holds up to 10 GB of repacked experts (`TELLUDA_EXPERT_CACHE_GB`), and in a batch each expert runs as one task on one core.
+| Weights | Kernel | Rate |
+|---|---|---|
+| Dense Q6_K and Q8_0 (mixers, delta-net and attention projections, output head) | signed bytes held in memory with integer block scales, sums kept in 32-bit integers over 256 values, one float conversion per block | 165 G multiply-adds/s on the output head with 8 columns, against 121 for the float-scale form |
+| IQ3_XXS and IQ3_S experts | repacked once to 4-bit codes and decoded with a byte shuffle | 12 to 20 G weights/s per core, against 2 for the file format |
+| IQ4_XS and Q4_K experts | 4-bit codes read straight from the file bytes | no decode step |
+| Other formats | AVX2 decode to floats | fallback |
+
+Activations are quantized to signed bytes, with one scale per 256 values for the dense kernel and one per 32 for the experts. This is the scheme of llama.cpp's CPU kernels, and it deviates from the exact single-precision product by 3 to 8 parts per thousand.
+
+The IQ3 repack exists because of one instruction. IQ3 decodes through a table lookup per four values, and AVX2 gather is very slow on this CPU, which carries the Gather Data Sampling mitigation. A direct IQ3 kernel reached only 2 G weights/s per core with gather or with ordinary loads. IQ3 values are one of eight magnitudes with a sign, so each expert is repacked exactly to 4-bit codes on its first use. Block scales stay as the file's 4-bit code per 32 values and one float per 256, because the expert stage is limited by the bytes it reads: each layer reads about 75 MB for eight sequences in about 3.9 ms, close to what the memory can deliver. The cache holds up to 12 GB (`TELLUDA_EXPERT_CACHE_GB`), and the decoded dense weights take about 2.6 GB.
+
+Two smaller changes removed waiting. Product results are written to their final place from the parallel region, where an earlier version allocated, zeroed and transposed a temporary on one thread while seven waited. Wide products, as in a prompt step with hundreds of columns, run in column chunks of 32 so the activations stay in cache.
 
 ### Where the weights live
 
@@ -131,42 +142,36 @@ Every GPU configuration gives the same 18 tokens. On start the engine compares e
 
 ### Throughput through vLLM
 
-`engine/bench.py` measured the full path with 32 output tokens per request and greedy decoding. Each run started at a macOS CPU speed limit of 100, and every request in a run returned the same text. The raw rows are in [`bench/vllm/eval2`](bench/vllm/eval2) for the current CPU kernels and in [`bench/vllm/eval`](bench/vllm/eval) for the earlier evaluation.
+`engine/bench.py` measured the full path with 32 output tokens per request and greedy decoding, on the CPU alone. Each round started 150 to 180 s after the macOS CPU speed limit returned to 100, one untimed round ran first so the expert cache was filled, and every request in a round returned the same text. The raw rows are in [`bench/vllm`](bench/vllm), in `eval7` and `eval9` for the first two rows.
 
-| Configuration | Requests | First token | Decode, total | End to end, total | CPU limit at end |
+| Build | Requests | First token | Decode, total | End to end, total | CPU limit at end |
 |---|---:|---:|---:|---:|---:|
-| CPU only, integer kernels and expert cache | 1 | 1.37 s | 4.43 tokens/s | 3.92 tokens/s | 70 |
-| same | 8 | 7.60 s | 10.91 tokens/s | 8.41 tokens/s | 33 |
-| same, repeat | 8 | 7.96 s | 10.62 tokens/s | 8.18 tokens/s | 35 |
-| same | 16 | 14.24 s | 8.02 tokens/s | 6.57 tokens/s | 27 |
-| Earlier: CPU only, float kernels | 8 | 12.05 s | 9.42 tokens/s | 6.67 tokens/s | 64 |
-| Earlier: 80 experts per layer and device chain on the Radeon | 8 | 16.63 s | 9.98 tokens/s | 6.10 tokens/s | 100 |
+| Integer block scales (`eval7`), three rounds | 8 | 5.95 to 6.02 s | 20.5 to 20.7 tokens/s | 14.46 to 14.54 tokens/s | 87 to 100 |
+| Same with compact expert scales (`eval9`), three rounds | 8 | 5.46 to 6.45 s | 19.2 to 20.4 tokens/s | 14.02 to 14.62 tokens/s | 85 to 100 |
+| Same | 1 | 1.04 s | 6.59 tokens/s | 5.72 tokens/s | 100 |
+| Earlier: 4-bit expert cache with float block scales (`eval5`) | 8 | 6.61 to 6.68 s | 18.2 to 18.7 tokens/s | 12.8 to 13.1 tokens/s | 52 to 64 |
+| Earlier: first integer kernels (`eval2`), not rested | 8 | 7.60 to 7.96 s | 10.6 to 10.9 tokens/s | 8.2 to 8.4 tokens/s | 33 to 35 |
+| Earlier: float kernels (`eval`), not rested | 8 | 12.05 s | 9.42 tokens/s | 6.67 tokens/s | 64 |
 
-The decode column is the mean rate per request times the number of requests. The end-to-end column divides all output tokens by the wall time, so it includes the 25-token prompts.
+The decode column is the mean rate per request times the number of requests. The end-to-end column divides all output tokens by the wall time, so it includes the 25-token prompts, which are 44% of the tokens processed in this test.
 
-Eight requests is the best batch size, and sixteen is slower on every measure. Against the earlier CPU-only evaluation the integer kernels and the expert cache raise decode from 9.42 to about 10.8 tokens/s, raise the end-to-end rate from 6.67 to about 8.3, and bring the first token from 12.05 s to about 7.8 s. A single request stays near 4.4 tokens/s.
+Decode throughput for eight requests is about 20 tokens/s, and the end-to-end rate is 14.0 to 14.6. The two `eval7` and `eval9` builds are not distinguishable, since their ranges overlap. The current build also runs cooler: the CPU limit stayed between 85 and 100 through each round, whereas earlier builds ended between 33 and 64.
+
+Rest matters as much as the build. The same benchmark started the moment the limit read 100, without the extra rest, gave 13.1 to 14.7 tokens/s decode (`eval4`), and direct runs on a warm machine fell to 10.6. The table therefore describes a rested machine, and a server under continuous load will run slower.
 
 ### Direct decode runs
 
-`tv-run --batch 8` decodes eight sequences in lockstep after the prompt, with no frontend. These runs range from 10.9 to 12.7 tokens/s in total, and the spread follows the temperature of the machine.
+`tv-run --batch 8` decodes eight sequences in lockstep after the prompt, with no frontend. From a rested start these runs gave 17.26 and 17.49 tokens/s in total (248 tokens in 14.4 and 14.2 s) with the 4-bit expert cache and float block scales, before the integer block scales were added. Earlier builds ranged from 10.9 to 14.7.
 
-| CPU only, 8 sequences | Tokens/s in total | CPU limit at end |
-|---|---:|---:|
-| 120 tokens in 10.0 s | 12.05 | 100 |
-| 184 tokens in 14.5 s | 12.72 | 50 |
-| 184 tokens in 16.9 s, repeat | 10.91 | 43 |
-| 376 tokens in 33.8 s | 11.13 | 64 |
-| 752 tokens in 69.3 s, 16 sequences | 10.86 | 64 |
+Three alternatives were measured and rejected. Fewer or more threads than eight are slower (4, 6, 12 and 16 were tried). Two concurrent streams give the same rate as one on the CPU, and four are slower. Fusing products that share an input into one parallel region gave no gain.
 
-The vLLM figure sits at the low end of this range for two reasons. The scheduler admits at most 64 tokens per step, so for the first steps some requests decode while others are still in their 25-token prompt, and those slow steps count against the requests that started early. The server has also just processed a warm-up request and 200 prompt tokens when decoding starts, so it runs hotter.
-
-The Radeon no longer helps. With the integer kernels, the dense projections on the Radeon in two streams gave 8.38 tokens/s for eight sequences (184 tokens in 22.0 s), below every CPU-only run above. The device chain with experts was not measured again after the kernel change.
+The Radeon makes the engine slower. With the faster CPU kernels, dense projections on the Radeon in two streams gave 8.38 tokens/s, and the device chain with all experts on the CPU started at 1.0 s per step, twice the CPU-only step, and then slowed to between 7 and 16 s per step as both devices throttled. That run also left the CPU speed limit at 20 for more than an hour.
 
 ### What limits the speed
 
-Heat limits sustained speed. macOS cuts the CPU speed limit to between 27 and 64 within tens of seconds of full load, and the rates above follow it. Before the integer kernels, GPU configurations of eight sequences dropped from 8.6 to 9.4 tokens/s in runs of 8 to 10 s to between 4.7 and 6.3 tokens/s in runs of 31 to 39 s, whereas the CPU-only engine now holds 11.1 tokens/s over 34 s. The Radeon heats the same chassis, so work moved to it does not escape the limit.
+Heat limits sustained speed. macOS cuts the CPU speed limit to between 20 and 64 under continued full load, and the rates follow it. The current kernels do less work per token, so a 20 s round now ends with the limit at 85 to 100, but a machine that is already warm starts lower and stays lower.
 
-The work per token sets the ceiling. A rate of 12 tokens/s needs about 40 billion weights per second through a chain of layers in which each waits for the one before. The Radeon reaches about 100 billion multiply-adds per second on a large product with eight columns, but Telluda's own counter showed it busy for 26.3 s in a run whose prompt and decode took 42.4 s at 6.3 tokens/s. That counter includes the weight upload, so the share is an upper estimate, and it still shows that the Radeon is not idle capacity waiting to be used.
+The work per token sets the ceiling. One token needs about 3.3 billion multiply-adds, the dense kernel reaches about 165 billion per second on eight cores, and the experts are limited by memory bandwidth. The prompt phase already runs at that rate, which is why the end-to-end figure trails the decode figure: 200 prompt tokens take about 6 s whatever else improves. The decode phase runs at about two thirds of it, because a step is several hundred short parallel regions and a profile showed the threads busy about 73% of the time.
 
 Three measurements shaped the kernels and may help other Telluda users:
 
@@ -221,7 +226,9 @@ engine/qwen4/target/release/tv-run "$QWEN_MODEL" --threads 8 --n 18 \
 | `GPU` | `none` | `dense`, `chain`, `experts:N`, `experts:N+dense` or `experts:N+chain` |
 | `EXPERT_USAGE` | `engine/expert_usage_iq3.txt` | router counts that choose the experts for the Radeon |
 | `TELLUDA_KEEPALIVE` | unset | iterations of Telluda's keep-alive kernel |
-| `TELLUDA_EXPERT_CACHE_GB` | 10 | RAM for experts repacked to 4-bit codes, 0 to disable |
+| `TELLUDA_EXPERT_CACHE_GB` | 12 | RAM for experts repacked to 4-bit codes, 0 to disable |
+| `TELLUDA_DENSE_CACHE` | on | set to 0 to stop holding the dense weights as bytes with integer scales |
+| `TELLUDA_COL_CHUNK` | 32 | columns per pass of a wide product |
 | `TELLUDA_F32` | unset | set to 1 for exact single-precision products instead of the integer kernels |
 
 `tv-run` accepts the same GPU plans and adds `--batch`, `--streams`, `--prompt-only --usage-out FILE` for a calibration run, and `TELLUDA_PROFILE=1` for a per-part profile. `tv-kbench` times the CPU kernel of each weight format.
@@ -231,7 +238,7 @@ engine/qwen4/target/release/tv-run "$QWEN_MODEL" --threads 8 --n 18 \
 | Path | Content |
 |---|---|
 | `engine/qwen4/src/gguf.rs` | GGUF v3 reader with memory-mapped split files |
-| `engine/qwen4/src/quant.rs`, `simd.rs` | decoders for F32, F16, BF16, Q8_0, Q4_K, Q6_K, IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS, the row-parallel product, the AVX2 integer kernels and the 4-bit expert repack |
+| `engine/qwen4/src/quant.rs`, `simd.rs` | decoders for F32, F16, BF16, Q8_0, Q4_K, Q6_K, IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS, the row-parallel product, the integer kernels, the dense byte cache and the 4-bit expert repack |
 | `engine/qwen4/src/tables.rs` | IQ3 and IQ4 codebooks, generated from ggml's header by `tools/gen_tables.py` because they define the file format |
 | `engine/qwen4/src/model.rs` | Qwen4 forward pass: host path, device chain, streams, expert placement and balancing |
 | `engine/qwen4/src/gpu.rs`, `kernels/qwen4.cu` | Telluda backend through the CUDA driver API, and nine CUDA kernels |
@@ -249,13 +256,14 @@ engine/qwen4/target/release/tv-run "$QWEN_MODEL" --threads 8 --n 18 \
 - **Text only, no MTP.** The prediction block `blk.40` is not loaded, so there is no speculative decoding, and image inputs are not supported.
 - **Engine features not implemented.** Structured outputs are ignored, and prompt logprobs, prefix caching and LoRA are not available. Stop strings work because the frontend applies them.
 - **Prompts on the GPU path.** A prompt wider than eight columns runs on the host path, which is why the first token is slower with the device chain.
-- **Approximate products by default.** The integer kernels deviate from the exact product by 3 to 6 parts per thousand. The 32 tokens of the test prompt did not change, but other prompts may differ at near-ties, and `TELLUDA_F32=1` restores the exact path.
-- **Memory.** The expert cache takes up to 10 GB of RAM beside the memory-mapped model file.
+- **Approximate products by default.** The integer kernels deviate from the exact product by 3 to 8 parts per thousand. The 32 tokens of the test prompt did not change, but other prompts may differ at near-ties, and `TELLUDA_F32=1` restores the exact path.
+- **Memory.** The expert cache takes up to 12 GB of RAM and the dense cache about 2.6 GB, beside the memory-mapped model file. On this 32 GB machine that pushed other applications into swap during the tests.
+- **Rested figures.** The throughput tables describe rounds that start on a cooled machine. Continuous load is slower, and no long steady-state run was measured with the current build.
 - **Evidence is narrow.** Correctness rests on 32 greedy tokens of one prompt and identical text across batched requests. The throughput table has one run per row and no repeat, on a machine whose speed changes with temperature.
 
 ## Earlier llama.cpp build
 
-Before this engine the repository ran the same model with llama.cpp's `ggml-cuda` backend compiled to PTX and translated by Telluda. That build reached 7.72 decode tokens/s on the CPU and about 9.4 with 11 blocks on the Radeon for a single request, which is still faster than this engine's 4.43 tokens/s for one request. Its scripts and measurements remain in [`bench/`](bench/) and [`llm/`](llm/), with the comparison in [`bench/COMPARISON.md`](bench/COMPARISON.md) and [`bench/RESULTS.md`](bench/RESULTS.md), and its README is in the git history at commit `645c04b`.
+Before this engine the repository ran the same model with llama.cpp's `ggml-cuda` backend compiled to PTX and translated by Telluda. That build reached 7.72 decode tokens/s on the CPU and about 9.4 with 11 blocks on the Radeon for a single request, which is still faster than this engine's 6.6 tokens/s for one request. Its scripts and measurements remain in [`bench/`](bench/) and [`llm/`](llm/), with the comparison in [`bench/COMPARISON.md`](bench/COMPARISON.md) and [`bench/RESULTS.md`](bench/RESULTS.md), and its README is in the git history at commit `645c04b`.
 
 ## Acknowledgements
 

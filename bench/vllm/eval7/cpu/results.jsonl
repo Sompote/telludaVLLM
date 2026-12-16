@@ -1,0 +1,4 @@
+{"gpu": "none", "run": "vllm", "parallel": 8, "cpu_limit": [100, 87], "first_token_s": 6.02, "decode_tokens_per_s_per_request": 2.588, "output_tokens_per_s_total": 14.462, "same_text": true}
+{"gpu": "none", "run": "vllm", "parallel": 8, "cpu_limit": [100, 97], "first_token_s": 5.95, "decode_tokens_per_s_per_request": 2.566, "output_tokens_per_s_total": 14.469, "same_text": true}
+{"gpu": "none", "run": "vllm", "parallel": 8, "cpu_limit": [100, 100], "first_token_s": 5.96, "decode_tokens_per_s_per_request": 2.585, "output_tokens_per_s_total": 14.536, "same_text": true}
+{"gpu": "none", "run": "vllm", "parallel": 1, "cpu_limit": [100, 100], "first_token_s": 1.05, "decode_tokens_per_s_per_request": 6.567, "output_tokens_per_s_total": 5.697, "same_text": true}

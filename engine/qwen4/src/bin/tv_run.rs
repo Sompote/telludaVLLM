@@ -18,6 +18,7 @@ fn main() -> Result<()> {
     let model = PathBuf::from(args.next().ok_or_else(|| anyhow!("usage: tv-run MODEL.gguf --tokens IDS [--n N] [--threads T] [--expect IDS] [--gpu dense|experts:N|experts:N+dense --telluda LIB --ptx FILE]"))?);
     let (mut prompt, mut expect, mut n, mut threads) = (Vec::new(), Vec::new(), 32usize, 0usize);
     let (mut batch, mut streams) = (1usize, 1usize);
+    let mut warm = false;
     let (mut usage_out, mut usage_in, mut prompt_only): (Option<PathBuf>, Option<PathBuf>, bool) = (None, None, false);
     let (mut telluda, mut ptx, mut plan): (Option<PathBuf>, Option<PathBuf>, Option<GpuPlan>) = (None, None, None);
     while let Some(a) = args.next() {
@@ -31,6 +32,10 @@ fn main() -> Result<()> {
             "--streams" => streams = val()?.parse()?,
             "--usage-out" => usage_out = Some(PathBuf::from(val()?)),
             "--usage-in" => usage_in = Some(PathBuf::from(val()?)),
+            "--warm" => {
+                warm = true;
+                continue;
+            }
             "--prompt-only" => {
                 prompt_only = true;
                 continue;
@@ -65,6 +70,11 @@ fn main() -> Result<()> {
 
     eprintln!("AVX2 kernels: {}, integer path: {}, largest decoder deviation from scalar {:.1e}", telluda_qwen4::quant::fast_enabled(), telluda_qwen4::quant::int8_enabled(), model.check_decoders());
 
+    if warm {
+        let t = Instant::now();
+        model.warm_expert_cache();
+        eprintln!("expert cache warmed: {:.0} MiB in {:.1} s", model.expert_cache_mib(), t.elapsed().as_secs_f64());
+    }
     if prompt_only {
         // Calibration: run the prompt in chunks and save how often the router chose each expert.
         let mut st = model.new_state();
@@ -149,13 +159,17 @@ fn run_batch(model: &Model, prompt: &[u32], n: usize, batch: usize, streams: usi
     let mut outs: Vec<Vec<u32>> = last.iter().map(|&t| vec![t]).collect();
     let mut decode = Timing::default();
     let t1 = Instant::now();
+    let mut step_ms: Vec<u32> = Vec::new();
     for _ in 1..n {
+        let t_step = Instant::now();
         let toks: Vec<[u32; 1]> = last.iter().map(|&t| [t]).collect();
         let mut items: Vec<BatchItem<'_>> = states.iter_mut().zip(&toks).map(|(state, tokens)| BatchItem { state, tokens, want_logits: true }).collect();
         last = model.forward_streams(&mut items, streams, &mut decode)?.iter().map(|l| argmax(l.as_ref().unwrap())).collect();
         outs.iter_mut().zip(&last).for_each(|(o, &t)| o.push(t));
+        step_ms.push(t_step.elapsed().as_millis() as u32);
     }
     let dt = t1.elapsed().as_secs_f64();
+    eprintln!("step times (ms): {step_ms:?}");
     let total = batch * (n - 1);
     eprintln!("decode: {batch} sequences in {streams} streams, {total} tokens in {dt:.2} s ({:.2} tokens/s in total, {:.2} per sequence)", total as f64 / dt, (n - 1) as f64 / dt);
     eprintln!("decode time by part (s): {decode:?}");

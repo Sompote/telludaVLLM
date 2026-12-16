@@ -40,7 +40,7 @@ struct Opt {
     max_model_len: Option<usize>,
 
     /// Tokens scheduled in one forward pass, prompt chunks included.
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = 256)]
     max_num_batched_tokens: usize,
 
     /// Concurrent streams per step. Two keep the GPU and the CPU busy at the same time.
@@ -76,6 +76,10 @@ struct Opt {
     #[arg(long, env = "TELLUDA_PTX")]
     ptx: Option<PathBuf>,
 
+    /// Skip repacking the experts at start. They are then repacked on first use.
+    #[arg(long)]
+    no_warm: bool,
+
     /// Log a line when a request is queued and when it finishes.
     #[arg(long)]
     log_requests: bool,
@@ -105,6 +109,11 @@ fn main() -> Result<()> {
         let device = gpu.device.clone();
         let (mib, deviation) = model.enable_gpu(gpu, plan)?;
         info!(device, weights_mib = format!("{mib:.0}"), max_relative_deviation = format!("{deviation:.2e}"), "Telluda kernels enabled");
+    }
+    if !opt.no_warm && opt.expert_usage.is_some() {
+        let t = std::time::Instant::now();
+        model.warm_expert_cache();
+        info!(mib = format!("{:.0}", model.expert_cache_mib()), seconds = format!("{:.1}", t.elapsed().as_secs_f64()), "expert cache warmed");
     }
     let model = Arc::new(model);
     let max_model_len = opt.max_model_len.unwrap_or(model.hp.max_context).min(model.hp.max_context);

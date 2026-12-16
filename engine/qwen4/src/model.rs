@@ -157,6 +157,9 @@ struct Chain {
     free: std::sync::Mutex<Vec<ChainBufs>>,
 }
 
+/// Element-wise work up to this many floats runs on the calling thread.
+const SMALL: usize = 1 << 18;
+
 /// Columns one chain step can carry: the column limit of the dense kernel.
 const CHAIN_COLS: usize = 8;
 
@@ -409,7 +412,7 @@ impl Model {
         let output = g.tensor("output.weight").or_else(|_| g.tensor("token_embd.weight"))?;
         let ple_embd = g.tensor("per_layer_token_embd.weight").ok();
         let n_expert_all = hp.n_expert;
-        Ok(Model { hp, tok_embd, ple_embd, layers, head, output, gpu: None, gpu_experts: None, chain: None, nib_cache: Default::default(), nib_bytes: Default::default(), nib_budget: std::env::var("TELLUDA_EXPERT_CACHE_GB").ok().and_then(|v| v.parse::<f64>().ok()).map_or(10usize << 30, |g| (g * 1073741824.0) as usize), usage: (0..n_layer).map(|_| (0..n_expert_all).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()).collect(), usage_prior: None, _gguf: g })
+        Ok(Model { hp, tok_embd, ple_embd, layers, head, output, gpu: None, gpu_experts: None, chain: None, nib_cache: Default::default(), nib_bytes: Default::default(), nib_budget: std::env::var("TELLUDA_EXPERT_CACHE_GB").ok().and_then(|v| v.parse::<f64>().ok()).map_or(12usize << 30, |g| (g * 1073741824.0) as usize), usage: (0..n_layer).map(|_| (0..n_expert_all).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()).collect(), usage_prior: None, _gguf: g })
     }
 
     /// Matrix product. A weight with a device copy is shared by rows: the GPU takes the first
@@ -625,6 +628,33 @@ impl Model {
         Some(m)
     }
 
+    /// Fills the 4-bit expert cache before the first request, in parallel. With router counts
+    /// from an earlier run (`set_expert_usage`) it takes the experts that run selected, most
+    /// used first, as a server that has been running would hold. Without counts it takes all
+    /// experts in layer order until the budget is reached.
+    pub fn warm_expert_cache(&self) {
+        let (nf, e) = (self.hp.n_ff_exp, self.hp.n_embd);
+        let mut list: Vec<(u64, Tensor, usize, usize)> = Vec::new();
+        for (il, l) in self.layers.iter().enumerate() {
+            for ex in 0..self.hp.n_expert {
+                let count = match &self.usage_prior {
+                    Some(prior) if prior[il][ex] == 0 => continue,
+                    Some(prior) => prior[il][ex],
+                    None => 1,
+                };
+                for (t, rows) in [(l.ffn.gate_exps, nf), (l.ffn.up_exps, nf), (l.ffn.down_exps, e)] {
+                    if quant::NibMat::supports(t.ty) {
+                        list.push((count, t, ex, rows));
+                    }
+                }
+            }
+        }
+        list.sort_by(|a, b| b.0.cmp(&a.0));
+        list.par_iter().for_each(|(_, t, ex, rows)| {
+            self.nib(t, *ex, *rows);
+        });
+    }
+
     /// Megabytes of experts held in the 4-bit cache.
     pub fn expert_cache_mib(&self) -> f64 {
         self.nib_bytes.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1048576.0
@@ -676,10 +706,16 @@ impl Model {
         let wide = e * hc;
         let t_el = std::time::Instant::now();
         let mut xn = res.to_vec();
-        xn.par_chunks_exact_mut(e).enumerate().for_each(|(i, x)| {
+        // A decode step is too small to be worth waking the thread pool for.
+        let norm_one = |(i, x): (usize, &mut [f32])| {
             let s = i % hc;
             rms_norm(x, Some(&m.norm[s * e..(s + 1) * e]), hp.eps);
-        });
+        };
+        if xn.len() <= SMALL {
+            xn.chunks_exact_mut(e).enumerate().for_each(norm_one);
+        } else {
+            xn.par_chunks_exact_mut(e).enumerate().for_each(norm_one);
+        }
         prof("hc norm", t_el);
         let n_down = m.down.n_rows();
         let n_inj = n_down - m.n_lo;
@@ -718,7 +754,7 @@ impl Model {
     /// `res[s] += block_out * 2 * sigmoid(inject[s])` for every stream.
     fn hc_combine(&self, res: &mut [f32], block: &[f32], inject: &[f32]) {
         let (e, hc) = (self.hp.n_embd, self.hp.hc);
-        res.par_chunks_exact_mut(e * hc).enumerate().for_each(|(t, r)| {
+        let one = |(t, r): (usize, &mut [f32])| {
             let b = &block[t * e..(t + 1) * e];
             for s in 0..hc {
                 let w = 2.0 * sigmoid(inject[t * hc + s]);
@@ -726,7 +762,12 @@ impl Model {
                     *o += v * w;
                 }
             }
-        });
+        };
+        if res.len() <= SMALL {
+            res.chunks_exact_mut(e * hc).enumerate().for_each(one);
+        } else {
+            res.par_chunks_exact_mut(e * hc).enumerate().for_each(one);
+        }
     }
 
     /// Rotates the first `rope_dims` channels as pairs `(i, i + rope_dims / 2)`.

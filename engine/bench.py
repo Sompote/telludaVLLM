@@ -29,10 +29,15 @@ def cpu_limit():
     return int(found.group(1)) if found else None
 
 
+SETTLE = 0
+
+
 def cooldown(seconds):
+    """Waits for CPU limit 100, then `SETTLE` more seconds: the limit recovers before the chassis has cooled."""
     deadline = time.time() + seconds
     while time.time() < deadline and (cpu_limit() or 100) < 100:
         time.sleep(5)
+    time.sleep(SETTLE)
     return cpu_limit()
 
 
@@ -87,8 +92,11 @@ if __name__ == "__main__":
     ap.add_argument("--cooldown", type=int, default=300, help="Maximum wait in seconds for CPU limit 100 before each run")
     ap.add_argument("--port", type=int, default=18100)
     ap.add_argument("--skip-executor", action="store_true")
+    ap.add_argument("--settle", type=int, default=0, help="Extra seconds of rest after the CPU limit returns to 100")
+    ap.add_argument("--warm-round", action="store_true", help="Run one untimed round first so the expert cache is filled")
     args = ap.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
+    SETTLE = args.settle
 
     def record(row):
         print(json.dumps(row), flush=True)
@@ -108,6 +116,10 @@ if __name__ == "__main__":
             except OSError:
                 time.sleep(1)
         stream(args.port, 4)  # warm the page cache and the kernels
+        if args.warm_round:
+            # A full untimed round fills the expert cache, as a server that has been running would have.
+            with concurrent.futures.ThreadPoolExecutor(max(args.parallel)) as pool:
+                list(pool.map(lambda _: stream(args.port, args.tokens), range(max(args.parallel))))
         for parallel in args.parallel:
             record({"gpu": args.gpu, **served(args, parallel)})
     finally:

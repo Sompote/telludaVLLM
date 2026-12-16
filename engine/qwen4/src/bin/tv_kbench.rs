@@ -40,6 +40,25 @@ fn main() -> anyhow::Result<()> {
             t.ty, t.n_in(), dt * 1e3, (rows * t.n_in()) as f64 / dt / 1e9, dt8 * 1e3, (rows * t.n_in() * 8) as f64 / dt8 / 1e9
         );
     }
+    // Direct IQ3 products from the file bytes on one thread.
+    for name in ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_down_exps.weight"] {
+        let t = g.tensor(name)?;
+        let rows = if t.n_in() == 2048 { 512 } else { 2048 };
+        let x: Vec<f32> = (0..t.n_in()).map(|i| (i % 13) as f32 * 0.1 - 0.6).collect();
+        let mut y = vec![0.0f32; rows];
+        let mut exact = vec![0.0f32; rows];
+        telluda_qwen4::quant::matmul_exact(&t, 0, rows, &x, 1, &mut exact);
+        telluda_qwen4::quant::matmul_st(&t, 0, rows, &x, 1, &mut y);
+        let scale = exact.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-9);
+        let dev = exact.iter().zip(&y).fold(0.0f32, |m, (a, b)| m.max((a - b).abs())) / scale;
+        let reps = 400;
+        let t0 = Instant::now();
+        for _ in 0..reps {
+            telluda_qwen4::quant::matmul_st(&t, 0, rows, &x, 1, &mut y);
+        }
+        let dt = t0.elapsed().as_secs_f64() / reps as f64;
+        println!("{name:34} direct from file, 1 thread: {:7.3} ms {:6.2} G w/s | deviation {dev:.1e}", dt * 1e3, (rows * t.n_in()) as f64 / dt / 1e9);
+    }
     // The 4-bit expert cache on one thread, as experts run one per core in a batch.
     for name in ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_down_exps.weight"] {
         let t = g.tensor(name)?;
