@@ -216,6 +216,31 @@ pub fn fast_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("TELLUDA_SCALAR").is_none() && crate::simd::available())
 }
 
+/// The integer path multiplies packed weight codes by activations quantized to 8 bits per
+/// block of 32, as llama.cpp's CPU kernels do. `TELLUDA_F32=1` keeps activations in single precision.
+pub fn int8_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| fast_enabled() && std::env::var_os("TELLUDA_F32").is_none())
+}
+
+/// One weight row against every activation column, on the integer path.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn row_dots_i8(ty: Ty, src: &[u8], wq: &mut [i8], s16: &mut [f32], m32: &mut [f32], act: &crate::simd::ActQ, n_in: usize, o: &mut [f32]) {
+    let nb = n_in / 32;
+    // SAFETY: `int8_enabled` is set only after the CPU features were detected.
+    let has_min = unsafe { crate::simd::row_i8(ty, src, wq, s16, m32) };
+    for (t, v) in o.iter_mut().enumerate() {
+        let (sx, xq) = (&act.scale[t * nb..(t + 1) * nb], &act.q[t * n_in..(t + 1) * n_in]);
+        let mut d = unsafe { crate::simd::dot_i8(wq, s16, xq, sx) };
+        if has_min {
+            let sums = &act.sum[t * nb..(t + 1) * nb];
+            d -= m32.iter().zip(sx).zip(sums).map(|((m, s), q)| m * s * q).sum::<f32>();
+        }
+        *v = d;
+    }
+}
+
 #[inline]
 fn decode(ty: Ty, src: &[u8], buf: &mut [f32], fast: bool) {
     if fast && crate::simd::supports(ty) {
@@ -264,6 +289,26 @@ pub fn matmul(w: &Tensor, row0: usize, n_rows: usize, xs: &[f32], n_cols: usize,
     let ty = w.ty;
     let fast = fast_enabled();
     let rb = w.row_bytes();
+    if int8_enabled() && crate::simd::supports_i8(ty) && n_in % 32 == 0 {
+        let act = crate::simd::quantize_cols(xs);
+        let nb = n_in / 32;
+        let bytes = &w.bytes()[row0 * rb..(row0 + n_rows) * rb];
+        let mut tmp = vec![0.0f32; n_rows * n_cols];
+        tmp.par_chunks_exact_mut(n_cols).zip(bytes.par_chunks_exact(rb)).with_min_len(8).for_each_init(
+            || (vec![0i8; n_in], vec![0.0f32; n_in / 16], vec![0.0f32; nb]),
+            |(wq, s16, m32), (o, src)| row_dots_i8(ty, src, wq, s16, m32, &act, n_in, o),
+        );
+        if n_cols == 1 {
+            out.copy_from_slice(&tmp);
+        } else {
+            for r in 0..n_rows {
+                for t in 0..n_cols {
+                    out[t * n_rows + r] = tmp[r * n_cols + t];
+                }
+            }
+        }
+        return;
+    }
     let bytes = &w.bytes()[row0 * rb..(row0 + n_rows) * rb];
     if n_cols == 1 {
         out.par_iter_mut().zip(bytes.par_chunks_exact(rb)).with_min_len(8).for_each_init(
@@ -292,16 +337,116 @@ pub fn matmul(w: &Tensor, row0: usize, n_rows: usize, xs: &[f32], n_cols: usize,
     }
 }
 
+/// Reference product in single precision from the scalar decoders, for checks of other kernels.
+pub fn matmul_exact(w: &Tensor, row0: usize, n_rows: usize, xs: &[f32], n_cols: usize, out: &mut [f32]) {
+    let n_in = w.n_in();
+    let mut buf = vec![0.0f32; n_in];
+    for r in 0..n_rows {
+        dequant_row(w.ty, w.row(row0 + r), &mut buf);
+        for t in 0..n_cols {
+            out[t * n_rows + r] = dot(&buf, &xs[t * n_in..(t + 1) * n_in]);
+        }
+    }
+}
+
 /// `matmul` on the calling thread only, for callers that already run one task per core.
 pub fn matmul_st(w: &Tensor, row0: usize, n_rows: usize, xs: &[f32], n_cols: usize, out: &mut [f32]) {
     let n_in = w.n_in();
     let (ty, fast, rb) = (w.ty, fast_enabled(), w.row_bytes());
     let bytes = &w.bytes()[row0 * rb..(row0 + n_rows) * rb];
+    if int8_enabled() && crate::simd::supports_i8(ty) && n_in % 32 == 0 {
+        let act = crate::simd::quantize_cols(xs);
+        let (mut wq, mut s16, mut m32) = (vec![0i8; n_in], vec![0.0f32; n_in / 16], vec![0.0f32; n_in / 32]);
+        let mut o = vec![0.0f32; n_cols];
+        for (r, src) in bytes.chunks_exact(rb).enumerate() {
+            row_dots_i8(ty, src, &mut wq, &mut s16, &mut m32, &act, n_in, &mut o);
+            for t in 0..n_cols {
+                out[t * n_rows + r] = o[t];
+            }
+        }
+        return;
+    }
     let mut buf = vec![0.0f32; n_in];
     for (r, src) in bytes.chunks_exact(rb).enumerate() {
         decode(ty, src, &mut buf, fast);
         for t in 0..n_cols {
             out[t * n_rows + r] = fdot(&buf, &xs[t * n_in..(t + 1) * n_in], fast);
+        }
+    }
+}
+
+/// Rows of an IQ3 weight repacked to 4-bit codes. IQ3 values are one of eight magnitudes with
+/// a sign, so the repack is exact, and it decodes with a byte shuffle where the file format
+/// needs a table gather.
+pub struct NibMat {
+    nib: Vec<u8>,
+    s32: Vec<f32>,
+    table: [i8; 16],
+    n_in: usize,
+    n_rows: usize,
+}
+
+impl NibMat {
+    /// Whether the weight format can be repacked.
+    pub fn supports(ty: Ty) -> bool {
+        matches!(ty, Ty::Iq3Xxs | Ty::Iq3S)
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.nib.len() + self.s32.len() * 4
+    }
+
+    /// Repacks `n_rows` rows starting at `row0`. Returns `None` when the CPU or the format does not fit.
+    pub fn build(w: &Tensor, row0: usize, n_rows: usize) -> Option<Self> {
+        if !int8_enabled() || !Self::supports(w.ty) || w.n_in() % 32 != 0 {
+            return None;
+        }
+        let n_in = w.n_in();
+        // Magnitude to level: IQ3_XXS holds 4, 12, ..., 52, 62 and IQ3_S holds 1, 3, ..., 15.
+        let (levels, shift): ([i8; 8], u32) = if w.ty == Ty::Iq3Xxs { ([4, 12, 20, 28, 36, 44, 52, 62], 3) } else { ([1, 3, 5, 7, 9, 11, 13, 15], 1) };
+        let mut table = [0i8; 16];
+        for (i, l) in levels.iter().enumerate() {
+            table[i] = *l;
+            table[i + 8] = -*l;
+        }
+        let mut nib = vec![0u8; n_rows * n_in / 2];
+        let mut s32 = vec![0.0f32; n_rows * n_in / 32];
+        let (mut wq, mut s16, mut m32) = (vec![0i8; n_in], vec![0.0f32; n_in / 16], vec![0.0f32; n_in / 32]);
+        for r in 0..n_rows {
+            // SAFETY: `int8_enabled` implies the CPU features.
+            unsafe { crate::simd::row_i8(w.ty, w.row(row0 + r), &mut wq, &mut s16, &mut m32) };
+            let code = |v: i8| -> u8 {
+                let level = (v.unsigned_abs() >> shift) as u8;
+                level | if v < 0 { 8 } else { 0 }
+            };
+            for b in 0..n_in / 32 {
+                let o = &mut nib[r * n_in / 2 + 16 * b..r * n_in / 2 + 16 * b + 16];
+                for j in 0..16 {
+                    o[j] = code(wq[32 * b + j]) | (code(wq[32 * b + 16 + j]) << 4);
+                }
+                s32[r * n_in / 32 + b] = s16[2 * b];
+            }
+        }
+        Some(NibMat { nib, s32, table, n_in, n_rows })
+    }
+
+    /// `out[t * n_rows + r] = row(r) . column(t)` for quantized activation columns.
+    pub fn matmul(&self, act: &crate::simd::ActQ, n_cols: usize, out: &mut [f32], parallel: bool) {
+        let (n_in, nb) = (self.n_in, self.n_in / 32);
+        let row = |r: usize, t: usize| -> f32 {
+            // SAFETY: a `NibMat` exists only when the CPU features were detected.
+            unsafe {
+                crate::simd::dot_nib(&self.nib[r * n_in / 2..(r + 1) * n_in / 2], &self.s32[r * nb..(r + 1) * nb], &self.table, &act.q[t * n_in..(t + 1) * n_in], &act.scale[t * nb..(t + 1) * nb])
+            }
+        };
+        if n_cols == 1 && parallel {
+            out.par_iter_mut().enumerate().with_min_len(64).for_each(|(r, o)| *o = row(r, 0));
+        } else {
+            for t in 0..n_cols {
+                for r in 0..self.n_rows {
+                    out[t * self.n_rows + r] = row(r, t);
+                }
+            }
         }
     }
 }

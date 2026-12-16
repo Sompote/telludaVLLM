@@ -147,3 +147,8 @@ engine/qwen4/target/release/tv-run "$QWEN_MODEL" --threads 8 --n 12 \
 - **Text only, no MTP.** The prediction block `blk.40` is not loaded, so there is no speculative decoding, and image inputs are not supported.
 - **Engine features not implemented.** Structured outputs are ignored, and prompt logprobs, prefix caching and LoRA are not available. Stop strings work because the frontend applies them.
 - **Correctness evidence is one prompt.** The check covers 32 greedy tokens of a single prompt and four short requests through the server. It does not establish general model quality.
+
+## Integer kernels and the 4-bit expert cache
+
+A single-thread benchmark (`tv-kbench`) showed that the IQ3 expert decode ran at 2.4 G weights/s per core against 8.0 for Q6_K, because each group of values needs a table gather. Two changes followed. Products now use signed-byte weights and activations quantized to 8 bits per block of 32, which adds 20 to 40% on large dense products (115 against 82 G MAC/s on the delta-net input with eight columns) and deviates from the exact product by 3 to 6 parts per thousand. Each IQ3 expert is repacked exactly to 4-bit codes on first use and decoded with a byte shuffle, which runs at 17 to 20 G weights/s per core. Direct decode of eight sequences on the CPU then gave 10.9 to 12.7 tokens/s, the vLLM path gave 10.6 to 10.9, and dense projections on the Radeon in two streams gave 8.38. The main README carries the tables.
+

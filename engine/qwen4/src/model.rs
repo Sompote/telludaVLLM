@@ -103,6 +103,10 @@ pub struct Model {
     gpu: Option<(Gpu, HashMap<usize, DevWeight>)>,
     gpu_experts: Option<(PoolGrids, Vec<Option<DevExperts>>)>,
     chain: Option<Chain>,
+    /// Experts repacked to 4-bit codes on first use, keyed by weight and expert, within a byte budget.
+    nib_cache: std::sync::RwLock<HashMap<(usize, usize), std::sync::Arc<quant::NibMat>>>,
+    nib_bytes: std::sync::atomic::AtomicUsize,
+    nib_budget: usize,
     /// Router selections per layer and expert since load, and an optional prior from a calibration run.
     usage: Vec<Vec<std::sync::atomic::AtomicU64>>,
     usage_prior: Option<Vec<Vec<u64>>>,
@@ -405,7 +409,7 @@ impl Model {
         let output = g.tensor("output.weight").or_else(|_| g.tensor("token_embd.weight"))?;
         let ple_embd = g.tensor("per_layer_token_embd.weight").ok();
         let n_expert_all = hp.n_expert;
-        Ok(Model { hp, tok_embd, ple_embd, layers, head, output, gpu: None, gpu_experts: None, chain: None, usage: (0..n_layer).map(|_| (0..n_expert_all).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()).collect(), usage_prior: None, _gguf: g })
+        Ok(Model { hp, tok_embd, ple_embd, layers, head, output, gpu: None, gpu_experts: None, chain: None, nib_cache: Default::default(), nib_bytes: Default::default(), nib_budget: std::env::var("TELLUDA_EXPERT_CACHE_GB").ok().and_then(|v| v.parse::<f64>().ok()).map_or(10usize << 30, |g| (g * 1073741824.0) as usize), usage: (0..n_layer).map(|_| (0..n_expert_all).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()).collect(), usage_prior: None, _gguf: g })
     }
 
     /// Matrix product. A weight with a device copy is shared by rows: the GPU takes the first
@@ -492,7 +496,7 @@ impl Model {
                     let xs: Vec<f32> = (0..t.n_in() * 3).map(|i| ((i * 2654435761usize) % 2001) as f32 / 1000.0 - 1.0).collect();
                     let mut a = vec![0.0f32; n * 3];
                     let mut b = vec![0.0f32; n * 3];
-                    quant::matmul(&t, 0, n, &xs, 3, &mut a);
+                    quant::matmul_exact(&t, 0, n, &xs, 3, &mut a);
                     gpu.matmul(&d, 0, n, &xs, 3, &mut b)?;
                     let scale = a.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
                     let diff = a.iter().zip(&b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs())) / scale;
@@ -586,10 +590,10 @@ impl Model {
                 let ex = d.slot.iter().position(|&s| s == slot).unwrap();
                 let x = &xs[col as usize * e..(col as usize + 1) * e];
                 let (mut act, mut up, mut want) = (vec![0.0f32; nf], vec![0.0f32; nf], vec![0.0f32; e]);
-                quant::matmul(&f.gate_exps, ex * nf, nf, x, 1, &mut act);
-                quant::matmul(&f.up_exps, ex * nf, nf, x, 1, &mut up);
+                quant::matmul_exact(&f.gate_exps, ex * nf, nf, x, 1, &mut act);
+                quant::matmul_exact(&f.up_exps, ex * nf, nf, x, 1, &mut up);
                 act.iter_mut().zip(&up).for_each(|(g, u)| *g = silu(*g) * u);
-                quant::matmul(&f.down_exps, ex * e, e, &act, 1, &mut want);
+                quant::matmul_exact(&f.down_exps, ex * e, e, &act, 1, &mut want);
                 let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
                 let diff = want.iter().zip(&got[j * e..(j + 1) * e]).fold(0.0f32, |m, (a, b)| m.max((a - b).abs())) / scale;
                 if !(diff < 1e-3) {
@@ -600,6 +604,30 @@ impl Model {
         }
         let mib = (on_gpu.len() * n * Gpu::expert_bytes(e, nf)) as f64 / 1048576.0;
         Ok((grids, dev, mib, worst))
+    }
+
+    /// The 4-bit repack of one expert's rows, built on first use while the cache budget lasts.
+    fn nib(&self, w: &Tensor, ex: usize, rows: usize) -> Option<std::sync::Arc<quant::NibMat>> {
+        if !quant::NibMat::supports(w.ty) || self.nib_budget == 0 {
+            return None;
+        }
+        let key = (w.key(), ex);
+        if let Some(m) = self.nib_cache.read().unwrap().get(&key) {
+            return Some(m.clone());
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.nib_bytes.load(Relaxed) >= self.nib_budget {
+            return None;
+        }
+        let m = std::sync::Arc::new(quant::NibMat::build(w, ex * rows, rows)?);
+        self.nib_bytes.fetch_add(m.bytes(), Relaxed);
+        self.nib_cache.write().unwrap().insert(key, m.clone());
+        Some(m)
+    }
+
+    /// Megabytes of experts held in the 4-bit cache.
+    pub fn expert_cache_mib(&self) -> f64 {
+        self.nib_bytes.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1048576.0
     }
 
     /// Router selection counts per layer and expert since the model was loaded.
@@ -998,7 +1026,17 @@ impl Model {
         let cpu_part = |y: &mut [f32]| {
             // With many experts in the layer each one is a task on one core. With few, the rows
             // of each product are spread over the cores instead.
-            let per_expert = by_expert.len() >= 2 * rayon::current_num_threads();
+            let per_expert = by_expert.len() >= 4;
+            // One product of an expert: from the 4-bit cache when it holds the expert, else from the file format.
+            let emm = |w: &Tensor, ex: usize, rows: usize, xs: &[f32], n: usize, out: &mut [f32]| {
+                if let Some(m) = self.nib(w, ex, rows) {
+                    m.matmul(&crate::simd::quantize_cols(xs), n, out, !per_expert);
+                } else if per_expert {
+                    quant::matmul_st(w, ex * rows, rows, xs, n, out);
+                } else {
+                    quant::matmul(w, ex * rows, rows, xs, n, out);
+                }
+            };
             let run = |ex: usize, cols: &Vec<(usize, f32)>| -> Vec<f32> {
                 let n = cols.len();
                 let mut xs = vec![0.0f32; e * n];
@@ -1008,21 +1046,12 @@ impl Model {
                 let mut act = vec![0.0f32; nf * n];
                 let mut up = vec![0.0f32; nf * n];
                 let mut down = vec![0.0f32; e * n];
-                if per_expert {
-                    quant::matmul_st(&f.gate_exps, ex * nf, nf, &xs, n, &mut act);
-                    quant::matmul_st(&f.up_exps, ex * nf, nf, &xs, n, &mut up);
-                } else {
-                    quant::matmul(&f.gate_exps, ex * nf, nf, &xs, n, &mut act);
-                    quant::matmul(&f.up_exps, ex * nf, nf, &xs, n, &mut up);
-                }
+                emm(&f.gate_exps, ex, nf, &xs, n, &mut act);
+                emm(&f.up_exps, ex, nf, &xs, n, &mut up);
                 for (g, u) in act.iter_mut().zip(&up) {
                     *g = silu(*g) * u;
                 }
-                if per_expert {
-                    quant::matmul_st(&f.down_exps, ex * e, e, &act, n, &mut down);
-                } else {
-                    quant::matmul(&f.down_exps, ex * e, e, &act, n, &mut down);
-                }
+                emm(&f.down_exps, ex, e, &act, n, &mut down);
                 down
             };
             let list: Vec<(&usize, &Vec<(usize, f32)>)> = by_expert.iter().collect();

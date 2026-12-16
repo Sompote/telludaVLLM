@@ -63,7 +63,7 @@ fn main() -> Result<()> {
     }
     eprintln!("loaded in {:.2} s: {} layers, vocabulary {}", t0.elapsed().as_secs_f64(), model.hp.n_layer, model.hp.n_vocab);
 
-    eprintln!("AVX2 kernels: {}, largest decoder deviation from scalar {:.1e}", telluda_qwen4::quant::fast_enabled(), model.check_decoders());
+    eprintln!("AVX2 kernels: {}, integer path: {}, largest decoder deviation from scalar {:.1e}", telluda_qwen4::quant::fast_enabled(), telluda_qwen4::quant::int8_enabled(), model.check_decoders());
 
     if prompt_only {
         // Calibration: run the prompt in chunks and save how often the router chose each expert.
@@ -111,6 +111,7 @@ fn run_single(model: &Model, prompt: &[u32], expect: &[u32], n: usize) -> Result
     let steps = out.len().saturating_sub(1).max(1);
     eprintln!("decode: {} steps in {:.2} s ({:.2} tokens/s)", steps, decode_s, steps as f64 / decode_s);
     eprintln!("decode time by part (s): {decode_timing:?}");
+    eprintln!("expert cache: {:.0} MiB", model.expert_cache_mib());
     split_profile();
     println!("{}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
     if !expect.is_empty() {
@@ -158,6 +159,7 @@ fn run_batch(model: &Model, prompt: &[u32], n: usize, batch: usize, streams: usi
     let total = batch * (n - 1);
     eprintln!("decode: {batch} sequences in {streams} streams, {total} tokens in {dt:.2} s ({:.2} tokens/s in total, {:.2} per sequence)", total as f64 / dt, (n - 1) as f64 / dt);
     eprintln!("decode time by part (s): {decode:?}");
+    eprintln!("expert cache: {:.0} MiB", model.expert_cache_mib());
     let g: Vec<f64> = telluda_qwen4::gpu::GPU_TIME.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9).collect();
     eprintln!("GPU during decode: dense calls {:.2} s, expert calls {:.2} s, busy {:.0}% of {dt:.2} s, streams waited {:.2} s for it", g[1], g[2], 100.0 * (g[1] + g[2]) / dt, g[0]);
     split_profile();
