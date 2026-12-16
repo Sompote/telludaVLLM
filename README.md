@@ -10,9 +10,9 @@ The engine reproduces the saved CPU reference for the first 18 greedy tokens and
 
 ## Architecture
 
-### Components
+The system is two programs joined by vLLM's own engine protocol. `vllm-rs` owns everything a client sees, and the engine owns everything that touches weights. The engine runs on the CPU. A Telluda path to the Radeon exists and is correct, but it is slower on this machine and is described last.
 
-The system is two programs. `vllm-rs` owns everything a client sees, and the engine owns everything that touches weights.
+### Components
 
 ```mermaid
 flowchart TB
@@ -23,33 +23,72 @@ flowchart TB
         chat["Chat template and tokenizer<br/>stop strings, streaming, detokenizer"]
     end
 
-    subgraph engine["vllm-telluda-engine: engine/core"]
+    subgraph core["vllm-telluda-engine: engine/core"]
         io["ZeroMQ loop<br/>requests, aborts, utility calls"]
         sched["Scheduler<br/>admission, continuous batching, stop rules"]
         sampler["Sampler<br/>temperature, top-k, top-p, penalties, logprobs"]
     end
 
     subgraph exec["telluda-qwen4: engine/qwen4"]
-        gguf["GGUF reader<br/>memory-mapped split files"]
-        fwd["Qwen4 forward pass<br/>batched over sequences, two concurrent streams"]
-        cpu["CPU kernels<br/>integer products, byte and 4-bit caches"]
-        gpu["Telluda backend<br/>CUDA driver API, PTX kernels"]
+        fwd["Qwen4 forward pass<br/>one batch of columns per step"]
+        state["Per-sequence state<br/>recurrence, attention cache, token history"]
+        dense["Dense kernel<br/>bytes with integer block scales"]
+        experts["Expert kernels<br/>4-bit cache and file bytes"]
     end
 
-    telluda["Telluda<br/>PTX to Metal"]
-    radeon["Radeon Pro 5500M<br/>two 3.5 GB heaps"]
+    subgraph mem["Memory"]
+        gguf["GGUF file, memory-mapped<br/>28.7 GB on disk"]
+        dcache["Dense byte cache<br/>about 2.6 GB"]
+        ecache["Expert 4-bit cache<br/>up to 12 GB"]
+    end
+
+    gpu["Optional: Telluda backend<br/>PTX kernels on the Radeon"]
 
     client --> http --> chat
     chat -- "token ids, sampling parameters<br/>ZeroMQ + MessagePack" --> io
     io --> sched --> fwd
     fwd --> sampler --> io
     io -- "new token ids, finish reason" --> chat
-    gguf --> fwd
-    fwd --> cpu
-    fwd --> gpu --> telluda --> radeon
+    fwd <--> state
+    fwd --> dense --> dcache
+    fwd --> experts --> ecache
+    experts --> gguf
+    gguf -. "decoded once" .-> dcache
+    gguf -. "repacked on first use" .-> ecache
+    fwd -.-> gpu
 ```
 
-The boundary between the two programs is vLLM's own engine-core protocol, which carries token ids in and token ids out. The frontend therefore needs only the tokenizer files, and the engine never sees text. The engine registers with the frontend through the same handshake that vLLM's Python engine uses and reports its context length and batch limits there.
+The boundary between the two programs carries token ids in and token ids out. The frontend therefore needs only the tokenizer files, and the engine never sees text. The engine registers with the frontend through the same handshake that vLLM's Python engine uses and reports its context length and batch limits there.
+
+### A request through the system
+
+The scheduler works in steps, as vLLM's does. Each step it admits waiting requests into free slots, gives every decoding request one column, fills the rest of a 256-token budget with prompt tokens, and runs one forward pass over all columns. With eight slots (`SEQS=8`) and eight requests of 25 prompt tokens, the first step therefore carries 200 prompt columns, and every later step carries eight.
+
+```mermaid
+sequenceDiagram
+    participant C as Clients
+    participant F as vllm-rs
+    participant S as Scheduler
+    participant M as Forward pass
+
+    C->>F: 8 chat requests
+    F->>S: 8 requests as token ids
+    Note over S,M: Prompt step
+    S->>M: 200 prompt columns
+    M-->>S: logits of the last token of each request
+    S-->>F: first token of each request
+    loop one step per output token
+        Note over S,M: Decode step
+        S->>M: 8 columns, one per request
+        M-->>S: 8 logit vectors
+        S->>S: sample, apply stop rules
+        S-->>F: 8 new token ids
+        F-->>C: streamed text
+    end
+    S-->>F: finish reasons
+```
+
+A weight row costs the same to read whether it multiplies one column or eight, which is why batching pays: eight requests decode at about 20 tokens/s in total, against 6.6 for one.
 
 ### The model
 
@@ -75,9 +114,79 @@ flowchart LR
 
 One token reads about 3.3 billion weights: 1.0 billion in routed experts, 1.8 billion in dense projections and 0.5 billion in the output projection. This count, and not the parameter total, sets the speed.
 
-### One decode step
+### One layer on the CPU
 
-On the CPU alone, which is the recommended configuration, a step is the same sequence of products with every box on the host. The diagram below shows the optional device chain, which is correct but slower on this machine. A layer alternates between dense work and expert work. With the device chain enabled, the dense products of a layer and the element-wise steps between them stay on the Radeon, and the host reads back only two small vectors per layer. Two streams run this sequence at the same time on half of the batch each, so that one uses the CPU while the other waits for the Radeon.
+Every stage of a layer is a product with one of two kernels, or a short element-wise step. The dense stages share one read of each weight row across all columns of the batch. The experts differ per token, so tokens that route to the same expert share its rows and each expert runs as one task on one core.
+
+```mermaid
+flowchart TB
+    res["Residual streams<br/>4 x 2,048 per column"]
+
+    subgraph mixer1["Mixer"]
+        n1["Norm per stream"] --> d1["Down 8,192 to 260<br/>dense kernel"] --> u1["Up 256 to 8,192<br/>dense kernel"] --> g1["Gated mean of streams"]
+    end
+
+    subgraph tok["Token mixer"]
+        proj["Projections<br/>dense kernel"] --> seq["Recurrence or attention<br/>per sequence, on its state"] --> outp["Output projection<br/>dense kernel"]
+    end
+
+    subgraph mixer2["Mixer"]
+        m2["Norm, down, up, gated mean<br/>dense kernel"]
+    end
+
+    subgraph ffn["Feed-forward"]
+        router["Router<br/>softmax, top 8 of 256"]
+        shared["Shared expert<br/>dense kernel"]
+        routed["Routed experts, one task per expert<br/>4-bit cache or file bytes"]
+        router --> routed
+    end
+
+    res --> n1
+    g1 --> proj
+    outp --> c1["Combine into streams"]
+    c1 --> m2
+    m2 --> router
+    m2 --> shared
+    routed --> c2["Combine into streams"]
+    shared --> c2
+    c2 --> nxt["Next layer"]
+```
+
+The state of a sequence stays with the engine between steps: the token history, the convolution and recurrence state of the 30 delta-net layers, and the key and value cache of the 10 attention layers. The recurrence state is the larger part, about 66 MB per sequence (30 layers of 32 heads of 128 by 128 floats plus the convolution history).
+
+### CPU kernels
+
+The CPU path multiplies packed weight codes directly and never expands a row to floats. Four kernels cover the model, and each was added because a profile showed the step it replaces.
+
+| Weights | Kernel | Rate |
+|---|---|---|
+| Dense Q6_K and Q8_0 (mixers, delta-net and attention projections, output head) | signed bytes held in memory with integer block scales, sums kept in 32-bit integers over 256 values, one float conversion per block | 165 G multiply-adds/s on the output head with 8 columns, against 121 for the float-scale form |
+| IQ3_XXS and IQ3_S experts | repacked once to 4-bit codes and decoded with a byte shuffle | 12 to 20 G weights/s per core, against 2 for the file format |
+| IQ4_XS and Q4_K experts | 4-bit codes read straight from the file bytes | no decode step |
+| Other formats | AVX2 decode to floats | fallback |
+
+Activations are quantized to signed bytes, with one scale per 256 values for the dense kernel and one per 32 for the experts. This is the scheme of llama.cpp's CPU kernels, and it deviates from the exact single-precision product by 3 to 8 parts per thousand.
+
+The IQ3 repack exists because of one instruction. IQ3 decodes through a table lookup per four values, and AVX2 gather is very slow on this CPU, which carries the Gather Data Sampling mitigation. A direct IQ3 kernel reached only 2 G weights/s per core with gather or with ordinary loads. IQ3 values are one of eight magnitudes with a sign, so each expert is repacked exactly to 4-bit codes on its first use. Block scales stay as the file's 4-bit code per 32 values and one float per 256, because the expert stage is limited by the bytes it reads: each layer reads about 75 MB for eight sequences in about 3.9 ms, close to what the memory can deliver. The cache holds up to 12 GB (`TELLUDA_EXPERT_CACHE_GB`), and the decoded dense weights take about 2.6 GB.
+
+Two smaller changes removed waiting. Product results are written to their final place from the parallel region, where an earlier version allocated, zeroed and transposed a temporary on one thread while seven waited. Wide products, as in a prompt step with hundreds of columns, run in column chunks of 32 so the activations stay in cache.
+
+### Memory
+
+| What | Size | Kind |
+|---|---:|---|
+| GGUF file | 28.7 GB on disk | memory-mapped, only touched pages are resident |
+| of which the n-gram table and token embedding | about 11.8 GB | a few rows per token |
+| of which IQ4_XS and Q4_K experts, read directly | about 4.4 GB | resident as they are used |
+| Dense byte cache | about 2.6 GB | allocated, built on first use of each weight |
+| Expert 4-bit cache | up to 12 GB, 4.6 GB after one 32-token request | allocated, built on first use of each expert |
+| Per-sequence state | about 66 MB per sequence, plus 41 KB per cached token | allocated per request |
+
+Once an IQ3 expert is in the 4-bit cache, its pages in the file are no longer read. On this 32 GB machine the two caches pushed other applications into swap during the tests, so the cache budget is the setting to lower first.
+
+### Optional GPU path through Telluda
+
+The engine can also run kernels on the Radeon Pro 5500M. Telluda exports the CUDA driver API and translates the PTX of `engine/qwen4/kernels/qwen4.cu` to Metal. Three plans exist: the large dense products, a share of each layer's experts chosen from router counts, and a device chain that keeps a layer's dense products and the element-wise steps between them on the Radeon. Every plan gives the same tokens as the CPU, and the start-up check compares each kernel with an exact reference. None is faster than the CPU kernels on this machine, so `GPU=none` is the default.
 
 ```mermaid
 sequenceDiagram
@@ -100,28 +209,8 @@ sequenceDiagram
     H->>G: upload routed sum, launch combine
 ```
 
-The sequence state stays on the host in every configuration: the token history, the convolution and recurrence state of the delta-net layers, and the key and value cache of the attention layers. The CPU-only path and the device chain therefore interoperate, and a prompt wider than eight columns runs on the host path before decoding continues on the chain.
 
-### CPU kernels
-
-The CPU path multiplies packed weight codes directly and never expands a row to floats. Four kernels cover the model, and each was added because a profile showed the step it replaces.
-
-| Weights | Kernel | Rate |
-|---|---|---|
-| Dense Q6_K and Q8_0 (mixers, delta-net and attention projections, output head) | signed bytes held in memory with integer block scales, sums kept in 32-bit integers over 256 values, one float conversion per block | 165 G multiply-adds/s on the output head with 8 columns, against 121 for the float-scale form |
-| IQ3_XXS and IQ3_S experts | repacked once to 4-bit codes and decoded with a byte shuffle | 12 to 20 G weights/s per core, against 2 for the file format |
-| IQ4_XS and Q4_K experts | 4-bit codes read straight from the file bytes | no decode step |
-| Other formats | AVX2 decode to floats | fallback |
-
-Activations are quantized to signed bytes, with one scale per 256 values for the dense kernel and one per 32 for the experts. This is the scheme of llama.cpp's CPU kernels, and it deviates from the exact single-precision product by 3 to 8 parts per thousand.
-
-The IQ3 repack exists because of one instruction. IQ3 decodes through a table lookup per four values, and AVX2 gather is very slow on this CPU, which carries the Gather Data Sampling mitigation. A direct IQ3 kernel reached only 2 G weights/s per core with gather or with ordinary loads. IQ3 values are one of eight magnitudes with a sign, so each expert is repacked exactly to 4-bit codes on its first use. Block scales stay as the file's 4-bit code per 32 values and one float per 256, because the expert stage is limited by the bytes it reads: each layer reads about 75 MB for eight sequences in about 3.9 ms, close to what the memory can deliver. The cache holds up to 12 GB (`TELLUDA_EXPERT_CACHE_GB`), and the decoded dense weights take about 2.6 GB.
-
-Two smaller changes removed waiting. Product results are written to their final place from the parallel region, where an earlier version allocated, zeroed and transposed a temporary on one thread while seven waited. Wide products, as in a prompt step with hundreds of columns, run in column chunks of 32 so the activations stay in cache.
-
-### Where the weights live
-
-This section describes the optional GPU plans, which are no longer the fastest configuration. The 5500M allows Metal buffers of at most 3.5 GB, so the GPU plan uses two Telluda heaps. The experts cannot all move to the Radeon, because they take 12.8 GB.
+The 5500M allows Metal buffers of at most 3.5 GB, so a plan with experts and dense weights uses two Telluda heaps. The experts cannot all move to the Radeon, because they take 12.8 GB in the file.
 
 | Weights | Size on device | Placement with `GPU=experts:80+chain` |
 |---|---:|---|
@@ -130,7 +219,8 @@ This section describes the optional GPU plans, which are no longer the fastest c
 | Other experts of those layers, and all experts of 16 layers | about 10.4 GB in the file | CPU, read from the memory-mapped GGUF |
 | Token embedding and n-gram table | about 11.8 GB in the file | CPU, a few rows per token |
 
-The experts on the Radeon are chosen from router counts over a 556-token calibration text that does not contain the benchmark prompt. On that text the 76 most selected experts of a layer take 77% of the selections on average, against 28% for the first 76 by index. A running cost estimate then divides each layer's expert jobs between the devices. The 16 layers without GPU experts store them as IQ4_XS, Q4_K or IQ3_S in the gate and up projections, and the expert kernels cover only the IQ3_XXS and IQ3_S layout of the other 24.
+
+The sequence state stays on the host in every plan, so the CPU path and the device chain interoperate, and a prompt wider than eight columns runs on the host before decoding continues on the chain.
 
 ## Results
 
