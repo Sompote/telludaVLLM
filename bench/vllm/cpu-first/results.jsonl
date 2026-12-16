@@ -1,0 +1,1 @@
+{"run": "executor", "cpu_limit": [47, 27], "prompt_tokens_per_s": 3.18, "decode_tokens_per_s": 1.42}

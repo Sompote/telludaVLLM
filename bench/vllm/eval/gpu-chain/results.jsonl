@@ -1,0 +1,3 @@
+{"gpu": "experts:80+chain", "run": "vllm", "parallel": 1, "cpu_limit": [100, 100], "first_token_s": 4.54, "decode_tokens_per_s_per_request": 3.201, "output_tokens_per_s_total": 2.298, "same_text": true}
+{"gpu": "experts:80+chain", "run": "vllm", "parallel": 4, "cpu_limit": [100, 100], "first_token_s": 10.41, "decode_tokens_per_s_per_request": 1.887, "output_tokens_per_s_total": 4.793, "same_text": true}
+{"gpu": "experts:80+chain", "run": "vllm", "parallel": 8, "cpu_limit": [100, 100], "first_token_s": 16.63, "decode_tokens_per_s_per_request": 1.248, "output_tokens_per_s_total": 6.095, "same_text": true}

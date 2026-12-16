@@ -1,0 +1,32 @@
+[package]
+name = "vllm-telluda-engine"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "vLLM engine core in Rust for macOS: speaks vLLM's engine-core protocol and runs Qwen4 GGUF weights"
+
+[[bin]]
+name = "vllm-telluda-engine"
+path = "src/main.rs"
+
+# The vLLM crates come from the vLLM 0.35.0 source release that engine/setup.sh unpacks into
+# engine/vendor. The versions below repeat the pins of vLLM's own Rust workspace, so the
+# protocol types and the ZeroMQ sockets are the same types on both sides.
+[dependencies]
+anyhow = "1.0.100"
+clap = { version = "4.5.38", features = ["derive", "env"] }
+futures = "0.3.31"
+rand = "0.9.3"
+rmpv = { version = "1.3.1", features = ["with-serde"] }
+serde = { version = "1.0.228", features = ["derive", "rc"] }
+tokio = { version = "1.47.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7.18", features = ["rt"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
+zeromq = { git = "https://github.com/zeromq/zmq.rs", rev = "67dcba97559ebe8e8206dab753710d8b9cb07591", default-features = false, features = ["tokio-runtime", "all-transport"] }
+vllm-engine-core-client = { path = "../vendor/vllm-0.35.0/rust/src/engine-core-client" }
+telluda-qwen4 = { path = "../qwen4" }
+
+[profile.release]
+opt-level = 3
+debug = 1

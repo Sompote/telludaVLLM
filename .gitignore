@@ -22,3 +22,7 @@ bench/mtp/ec_*.txt
 venv*/
 __pycache__/
 .DS_Store
+# vLLM engine: vendored vLLM source, build products and generated PTX
+engine/vendor/
+engine/*/target/
+engine/qwen4/kernels/*.ptx

@@ -1,0 +1,30 @@
+[package]
+name = "telluda-qwen4"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Rust executor for Qwen4-35B-A3B GGUF weights, the model half of the Telluda vLLM engine core"
+
+[lib]
+name = "telluda_qwen4"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tv-run"
+path = "src/bin/tv_run.rs"
+
+[dependencies]
+anyhow = "1"
+memmap2 = "0.9"
+rayon = "1.10"
+libloading = "0.8"
+
+[profile.release]
+opt-level = 3
+debug = 1
+codegen-units = 1
+lto = "thin"
+
+[[bin]]
+name = "tv-kbench"
+path = "src/bin/tv_kbench.rs"

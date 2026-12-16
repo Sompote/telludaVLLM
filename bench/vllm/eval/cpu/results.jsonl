@@ -1,0 +1,2 @@
+{"gpu": "none", "run": "vllm", "parallel": 1, "cpu_limit": [100, 100], "first_token_s": 1.92, "decode_tokens_per_s_per_request": 4.587, "output_tokens_per_s_total": 3.782, "same_text": true}
+{"gpu": "none", "run": "vllm", "parallel": 8, "cpu_limit": [100, 64], "first_token_s": 12.05, "decode_tokens_per_s_per_request": 1.177, "output_tokens_per_s_total": 6.672, "same_text": true}
